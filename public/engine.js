@@ -25,7 +25,7 @@ export function pointInRing(p, ring) {
 }
 export function pointInBuilding(p, rings) { return pointInRing(p,rings[0]) && !rings.slice(1).some(r=>pointInRing(p,r)); }
 export function raySegment(p, dx, dy, segment) {
-  const [ax,ay,bx,by]=segment,sx=bx-ax,sy=by-ay,den=dx*sy-dy*sx;
+  const ax=segment[0],ay=segment[1],bx=segment[2],by=segment[3],sx=bx-ax,sy=by-ay,den=dx*sy-dy*sx;
   if(Math.abs(den)<1e-10)return Infinity;
   const qx=ax-p.x,qy=ay-p.y,t=(qx*sy-qy*sx)/den,u=(qx*dy-qy*dx)/den;
   return t>=0.00001&&u>=-1e-9&&u<=1+1e-9?t:Infinity;
@@ -88,7 +88,7 @@ export function buildDataset(raw, suppliedMetadata) {
     const ring=ringFor(refs);if(!ring){malformedBuildings++;continue;}const box=bboxOf([ring]);if(intersects(box,extent))buildings.push({id:'w'+way.id,rings:[ring],box});
   }
   if(!edges.length)throw new Error('这个区域没有可用的步行路网。');
-  const segmentGrid=new Map(),buildingGrid=new Map(),segments=[],gridSize=48;
+  const segmentGrid=new Map(),buildingGrid=new Map(),segments=[],gridSize=12;
   // Imported ways can extend far beyond the requested region. Index only the
   // local extent plus maximum sight radius, never an unbounded remote polygon.
   const addGrid=(grid,box,id)=>{const minX=Math.max(box.minX,extent.minX-300),maxX=Math.min(box.maxX,extent.maxX+300),minY=Math.max(box.minY,extent.minY-300),maxY=Math.min(box.maxY,extent.maxY+300);for(let gx=Math.floor(minX/gridSize);gx<=Math.floor(maxX/gridSize);gx++)for(let gy=Math.floor(minY/gridSize);gy<=Math.floor(maxY/gridSize);gy++){const key=gx+':'+gy;if(!grid.has(key))grid.set(key,[]);grid.get(key).push(id);}};
@@ -123,7 +123,16 @@ export function visibilityPolygon(data,p,heading,options){
   if(ids.some(id=>pointInBuilding(p,data.buildings[id].rings)))return [];
   const half=fov/2,angles=[-half,half],steps=Math.ceil(options.fov/6);
   for(let i=1;i<steps;i++)angles.push(-half+fov*i/steps);
-  for(const id of nearbySegments(data,p,radius)){const seg=data.segments[id];for(const q of [[seg[0],seg[1]],[seg[2],seg[3]]]){if(Math.hypot(q[0]-p.x,q[1]-p.y)>radius+1)continue;const a=wrap(Math.atan2(q[1]-p.y,q[0]-p.x)-heading);for(const d of [-.000001,0,.000001])if(a+d>=-half&&a+d<=half)angles.push(a+d);}}
+  // Closed rings contribute every vertex once as the start of a wall.
+  const reach=radius+1;
+  for(const id of nearbySegments(data,p,reach)){
+    const seg=data.segments[id],x=seg[0]-p.x,y=seg[1]-p.y;
+    if(x*x+y*y>reach*reach)continue;
+    let a=Math.atan2(y,x)-heading;
+    if(a>Math.PI)a-=2*Math.PI;
+    if(a< -Math.PI)a+=2*Math.PI;
+    for(const d of [-.000001,0,.000001])if(a+d>=-half&&a+d<=half)angles.push(a+d);
+  }
   angles.sort((a,b)=>a-b);const unique=angles.filter((a,i)=>i===0||a-angles[i-1]>1e-8),poly=full?[]:[p];for(const a of unique)poly.push(rayCast(data,p,heading+a,radius));return poly;
 }
 function polygonArea(poly){let sum=0;for(let i=0,j=poly.length-1;i<poly.length;j=i++)sum+=poly[j].x*poly[i].y-poly[i].x*poly[j].y;return Math.abs(sum)/2;}
@@ -143,9 +152,9 @@ function createCoverageGrid(data,routes,options){
   for(let row=0;row<rows;row++)for(let col=0;col<cols;col++){const x=minX+(col+.5)*cell,y=minY+(row+.5)*cell;if(x<data.extent.minX||x>data.extent.maxX||y<data.extent.minY||y>data.extent.maxY){const i=row*cols+col;occupied[i>>>5]|=1<<(i&31);}}
   return {...grid,occupied};
 }
-function sampleRoute(data,route,step){
-  const samples=[];let walked=0,next=0;
-  for(const leg of route.legs){for(let k=0;k<leg.edgeIds.length;k++){const edge=data.edges[leg.edgeIds[k]],a=data.nodes[edge.from],b=data.nodes[edge.to];while(next<=walked+edge.length+1e-7){const t=clamp((next-walked)/edge.length,0,1);samples.push({x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t,heading:edge.heading,distance:next});next+=step;}if(k>0){const prev=data.edges[leg.edgeIds[k-1]];if(Math.abs(wrap(edge.heading-prev.heading))>.30)samples.push({x:a.x,y:a.y,heading:edge.heading,distance:walked});}walked+=edge.length;}}
+export function sampleRoute(data,route,step){
+  const samples=[];let walked=0,next=0,prev;
+  for(const leg of route.legs){for(let k=0;k<leg.edgeIds.length;k++){const edge=data.edges[leg.edgeIds[k]],a=data.nodes[edge.from],b=data.nodes[edge.to];while(next<=walked+edge.length+1e-7){const t=clamp((next-walked)/edge.length,0,1);samples.push({x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t,heading:edge.heading,distance:next});next+=step;}if(prev){if(Math.abs(wrap(edge.heading-prev.heading))>.30)samples.push({x:a.x,y:a.y,heading:edge.heading,distance:walked});}prev=edge;walked+=edge.length;}}
   const last=data.edges[route.legs.at(-1).edgeIds.at(-1)];if(last){const n=data.nodes[last.to];samples.push({x:n.x,y:n.y,heading:last.heading,distance:walked});}samples.sort((a,b)=>a.distance-b.distance);return samples;
 }
 function coverageGeoJSON(data,mask,grid){
@@ -191,6 +200,18 @@ export async function combineCandidates(data,legLists,options,budget,notify=()=>
   for(const {used,...route} of frontier)if(route.legs.length===legLists.length)routes.push(route);
   return {routes,truncated,expanded,frontierLimit:width};
 }
+// Shortest feasible walk retaining at least 90% of the extra view.
+export function compromise(routes,baseline){
+  const best=routes[0], gain=best.area-baseline.area;
+  if(gain<=0)return null;
+  const target=baseline.area+gain*.9;
+  let pick=best;
+  for(const route of routes){
+    if(route.area>=target && route.length<pick.length)pick=route;
+  }
+  return best.length-pick.length>=30 ? pick : null;
+}
+
 export async function planRoute(data,input,notify=()=>{}){
   validateRoutePoints(input.points);
   const options={detour:.25,backtrack:500,radius:120,fov:180,repeat:'none',quality:'standard',...input.options};
@@ -223,10 +244,10 @@ export async function planRoute(data,input,notify=()=>{}){
   if(!combined.length)throw new Error(`未找到同时满足约束的候选路线。最短参考为 ${(baselineLength/1000).toFixed(2)} 公里，投影回头 ${Math.round(baseline.backtracking)} 米、重复路段 ${Math.round(baseline.repeated)} 米。可以提高回头上限或允许少量重复。`);
   const limit=options.quality==='fine'?120:64,selected=combined.length<=limit?combined:Array.from({length:limit},(_,i)=>combined[Math.floor(i*(combined.length-1)/(limit-1))]);
   const routes=[baseline,...selected],grid=createCoverageGrid(data,routes,options),cache=new Map();let observerCount=0;
-  const maskAt=sample=>{const heading=options.fov===360?0:sample.heading,key=Math.round(sample.x*5)+':'+Math.round(sample.y*5)+':'+Math.round(heading*10000);if(cache.has(key))return cache.get(key);const polygon=visibilityPolygon(data,sample,heading,options),mask=new Uint32Array(grid.words);scanPolygon(polygon,grid,i=>{if(!(grid.occupied[i>>>5]&(1<<(i&31))))mask[i>>>5]|=1<<(i&31);});cache.set(key,mask);observerCount++;return mask;};
+  const maskAt=sample=>{const heading=options.fov===360?0:sample.heading,key=Math.round(sample.x*5)+':'+Math.round(sample.y*5)+':'+Math.round(heading*10000);if(cache.has(key))return cache.get(key);const polygon=visibilityPolygon(data,sample,heading,options),mask=new Uint32Array(grid.words);scanPolygon(polygon,grid,i=>{if(!(grid.occupied[i>>>5]&(1<<(i&31))))mask[i>>>5]|=1<<(i&31);});if(cache.size>=Math.floor(32*1024*1024/mask.byteLength))cache.delete(cache.keys().next().value);cache.set(key,mask);observerCount++;return mask;};
   for(let i=0;i<routes.length;i++){const route=routes[i];route.samples=sampleRoute(data,route,options.quality==='fine'?15:28);route.mask=new Uint32Array(grid.words);for(const sample of route.samples)unionInto(route.mask,maskAt(sample));route.area=bitCount(route.mask)*grid.cell*grid.cell;if(i%2===0){notify({stage:'visibility',progress:25+Math.round(70*(i+1)/routes.length),completed:i+1,total:routes.length,text:`建筑遮挡与覆盖去重：${i+1} / ${routes.length} 条路线`});await new Promise(resolve=>setTimeout(resolve,0));}}
-  selected.sort((a,b)=>b.area-a.area||a.backtracking-b.backtracking||a.length-b.length);const best=selected[0];
-  const clipped=best.samples.some(p=>p.x-options.radius<data.extent.minX||p.x+options.radius>data.extent.maxX||p.y-options.radius<data.extent.minY||p.y+options.radius>data.extent.maxY);
+  selected.sort((a,b)=>b.area-a.area||a.backtracking-b.backtracking||a.length-b.length);const best=selected[0],balanced=compromise(selected,baseline);
+  const clipped=[best,baseline,balanced].some(r=>r&&r.samples.some(p=>p.x-options.radius<data.extent.minX||p.x+options.radius>data.extent.maxX||p.y-options.radius<data.extent.minY||p.y+options.radius>data.extent.maxY));
   notify({stage:'done',progress:100,text:'路线计算完成'});
-  return {best:routePublic(data,best,grid),baseline:routePublic(data,baseline,grid),budget,baselineLength,snaps,inputPoints:input.points,candidatesGenerated:combined.length,candidatesEvaluated:selected.length,candidateSearchTruncated:combination.truncated,combinationsExpanded:combination.expanded,frontierLimit:combination.frontierLimit,observerCount,cellSize:grid.cell,sampleStep:options.quality==='fine'?15:28,axisDegrees:data.axisAngle/RAD,clipped,options,optimality:'best_evaluated_candidate',stats:data.stats,timestamp:data.metadata.timestamp};
+  return {balanced:balanced?routePublic(data,balanced,grid):null,best:routePublic(data,best,grid),baseline:routePublic(data,baseline,grid),budget,baselineLength,snaps,inputPoints:input.points,candidatesGenerated:combined.length,candidatesEvaluated:selected.length,candidateSearchTruncated:combination.truncated,combinationsExpanded:combination.expanded,frontierLimit:combination.frontierLimit,observerCount,cellSize:grid.cell,sampleStep:options.quality==='fine'?15:28,axisDegrees:data.axisAngle/RAD,clipped,options,optimality:'best_evaluated_candidate',stats:data.stats,timestamp:data.metadata.timestamp};
 }
